@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -46,6 +47,7 @@ public class YahooFinanceMarketDataProvider implements MarketDataProvider {
     private static final Logger log = LoggerFactory.getLogger(YahooFinanceMarketDataProvider.class);
     private static final Pattern VALID_SYMBOL = Pattern.compile("^[A-Z0-9][A-Z0-9.&-]{0,19}$");
     private static final int QUOTE_BATCH_SIZE = 50;
+    private static final int SPARK_BATCH_SIZE = 20;
     private static final Duration UNIVERSE_TTL = Duration.ofHours(12);
     private static final Duration CRUMB_TTL = Duration.ofMinutes(30);
     private static final Duration FUNDAMENTALS_TTL = Duration.ofHours(6);
@@ -57,6 +59,7 @@ public class YahooFinanceMarketDataProvider implements MarketDataProvider {
     private final ObjectMapper objectMapper;
     private final FundamentalsEvaluator evaluator;
     private final HoldingRepository holdingRepository;
+    private final ScreenerFallbackClient screenerClient;
     private final String yahooBaseUrl;
     private final String nseUniverseUrl;
     private final int concurrency;
@@ -75,12 +78,14 @@ public class YahooFinanceMarketDataProvider implements MarketDataProvider {
 
     private volatile String crumb;
     private volatile Instant crumbLoadedAt = Instant.EPOCH;
+    private volatile boolean crumbBlocked = false;
     private volatile String lastError;
 
     public YahooFinanceMarketDataProvider(
         ObjectMapper objectMapper,
         FundamentalsEvaluator evaluator,
         HoldingRepository holdingRepository,
+        ScreenerFallbackClient screenerClient,
         @Value("${market-data.yahoo-base-url:https://query1.finance.yahoo.com}") String yahooBaseUrl,
         @Value("${market-data.nse-universe-url:https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv}") String nseUniverseUrl,
         @Value("${market-data.batch-concurrency:4}") int concurrency
@@ -88,6 +93,7 @@ public class YahooFinanceMarketDataProvider implements MarketDataProvider {
         this.objectMapper = objectMapper;
         this.evaluator = evaluator;
         this.holdingRepository = holdingRepository;
+        this.screenerClient = screenerClient;
         this.yahooBaseUrl = yahooBaseUrl.endsWith("/") ? yahooBaseUrl.substring(0, yahooBaseUrl.length() - 1) : yahooBaseUrl;
         this.nseUniverseUrl = nseUniverseUrl;
         this.concurrency = Math.max(1, Math.min(concurrency, 6));
@@ -109,8 +115,33 @@ public class YahooFinanceMarketDataProvider implements MarketDataProvider {
         }
 
         ensureCrumb(false);
-        List<List<StockMeta>> batches = partition(stocks, QUOTE_BATCH_SIZE);
-        AtomicInteger totalUpdated = new AtomicInteger();
+        boolean v7Allowed = (crumb != null && !crumb.isBlank());
+        if (v7Allowed && !stocks.isEmpty()) {
+            try {
+                List<MarketTick> probe = fetchV7QuoteBatch(stocks.subList(0, Math.min(QUOTE_BATCH_SIZE, stocks.size())));
+                if (!probe.isEmpty()) {
+                    List<MarketTick> evaluatedProbe = new ArrayList<>(probe.size());
+                    for (MarketTick raw : probe) {
+                        evaluatedProbe.add(evaluateAndStore(raw).compactCopy());
+                    }
+                    batchConsumer.accept(evaluatedProbe);
+                }
+            } catch (CrumbUnauthorizedException ex) {
+                log.warn("Yahoo v7 returned HTTP 401/403 ({}); switching to crumb-free /v8/finance/spark feed.", ex.getMessage());
+                this.crumbBlocked = true;
+                v7Allowed = false;
+            } catch (Exception ex) {
+                log.warn("Yahoo v7 probe failed ({}); switching to crumb-free /v8/finance/spark feed.", ex.getMessage());
+                v7Allowed = false;
+            }
+        }
+
+        final boolean useV7 = v7Allowed;
+        List<StockMeta> remainingStocks = useV7 && stocks.size() > QUOTE_BATCH_SIZE
+            ? stocks.subList(QUOTE_BATCH_SIZE, stocks.size())
+            : (useV7 ? List.of() : stocks);
+        List<List<StockMeta>> batches = partition(remainingStocks, useV7 ? QUOTE_BATCH_SIZE : SPARK_BATCH_SIZE);
+        AtomicInteger totalUpdated = new AtomicInteger(useV7 ? Math.min(QUOTE_BATCH_SIZE, stocks.size()) : 0);
         AtomicInteger failedBatches = new AtomicInteger();
         AtomicReference<String> recentError = new AtomicReference<>();
 
@@ -125,7 +156,7 @@ public class YahooFinanceMarketDataProvider implements MarketDataProvider {
             for (List<StockMeta> batch : batches) {
                 futures.add(pool.submit(() -> {
                     try {
-                        List<MarketTick> rawTicks = fetchV7QuoteBatch(batch);
+                        List<MarketTick> rawTicks = useV7 ? fetchV7QuoteBatch(batch) : fetchSparkBatch(batch);
                         if (!rawTicks.isEmpty()) {
                             List<MarketTick> evaluated = new ArrayList<>(rawTicks.size());
                             for (MarketTick raw : rawTicks) {
@@ -138,10 +169,25 @@ public class YahooFinanceMarketDataProvider implements MarketDataProvider {
                         Thread.sleep(60L);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
+                    } catch (CrumbUnauthorizedException ex) {
+                        try {
+                            List<MarketTick> fallback = fetchSparkBatch(batch);
+                            if (!fallback.isEmpty()) {
+                                List<MarketTick> evaluated = new ArrayList<>(fallback.size());
+                                for (MarketTick raw : fallback) {
+                                    evaluated.add(evaluateAndStore(raw).compactCopy());
+                                }
+                                totalUpdated.addAndGet(evaluated.size());
+                                batchConsumer.accept(evaluated);
+                            }
+                        } catch (Exception sparkEx) {
+                            failedBatches.incrementAndGet();
+                            recentError.set(sparkEx.getMessage());
+                        }
                     } catch (Exception ex) {
                         failedBatches.incrementAndGet();
                         recentError.set(ex.getMessage());
-                        log.warn("Yahoo Finance v7 quote batch failed ({} symbols): {}", batch.size(), ex.getMessage());
+                        log.warn("Yahoo Finance quote batch failed ({} symbols): {}", batch.size(), ex.getMessage());
                     }
                 }));
             }
@@ -203,12 +249,13 @@ public class YahooFinanceMarketDataProvider implements MarketDataProvider {
             return Long.compare(mb, ma);
         });
 
-        List<String> targets = new ArrayList<>(maxStocks);
+        int effectiveMax = crumbBlocked ? Math.min(maxStocks, Math.max(25, holdingSet.size() + 10)) : maxStocks;
+        List<String> targets = new ArrayList<>(effectiveMax);
         for (MarketTick t : candidates) {
             Instant lastFetched = fundamentalsFetchedAt.get(t.symbol());
             if (lastFetched == null || lastFetched.isBefore(cutoff)) {
                 targets.add(t.symbol());
-                if (targets.size() >= maxStocks) {
+                if (targets.size() >= effectiveMax) {
                     break;
                 }
             }
@@ -397,36 +444,52 @@ public class YahooFinanceMarketDataProvider implements MarketDataProvider {
             && Duration.between(crumbLoadedAt, Instant.now()).compareTo(CRUMB_TTL) < 0) {
             return crumb;
         }
-        try {
-            cookieManager.getCookieStore().removeAll();
-            HttpRequest cookieReq = HttpRequest.newBuilder(URI.create("https://fc.yahoo.com/"))
-                .timeout(Duration.ofSeconds(8))
-                .header("User-Agent", USER_AGENT)
-                .GET()
-                .build();
-            httpClient.send(cookieReq, HttpResponse.BodyHandlers.discarding());
-
-            HttpRequest crumbReq = HttpRequest.newBuilder(URI.create(yahooBaseUrl + "/v1/test/getcrumb"))
-                .timeout(Duration.ofSeconds(8))
-                .header("User-Agent", USER_AGENT)
-                .header("Accept", "text/plain,*/*")
-                .GET()
-                .build();
-            HttpResponse<String> crumbResp = httpClient.send(crumbReq, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            if (crumbResp.statusCode() == 200) {
-                String body = crumbResp.body().trim();
-                if (!body.isEmpty() && body.length() < 64 && !body.contains("{")) {
-                    this.crumb = body;
-                    this.crumbLoadedAt = Instant.now();
-                    log.info("Obtained Yahoo Finance session crumb.");
-                    return this.crumb;
-                }
-            }
-            log.warn("Could not obtain Yahoo Finance crumb (HTTP {}).", crumbResp.statusCode());
-        } catch (Exception ex) {
-            log.warn("Failed to refresh Yahoo Finance crumb: {}", ex.getMessage());
+        if (!forceRefresh && crumbBlocked
+            && Duration.between(crumbLoadedAt, Instant.now()).compareTo(Duration.ofMinutes(10)) < 0) {
+            return null;
         }
-        return this.crumb;
+
+        String[][] attempts = new String[][]{
+            {"https://fc.yahoo.com/", yahooBaseUrl + "/v1/test/getcrumb"},
+            {"https://finance.yahoo.com/", "https://query2.finance.yahoo.com/v1/test/getcrumb"}
+        };
+        for (String[] pair : attempts) {
+            try {
+                cookieManager.getCookieStore().removeAll();
+                HttpRequest cookieReq = HttpRequest.newBuilder(URI.create(pair[0]))
+                    .timeout(Duration.ofSeconds(8))
+                    .header("User-Agent", USER_AGENT)
+                    .header("Accept", "text/html,*/*")
+                    .GET()
+                    .build();
+                httpClient.send(cookieReq, HttpResponse.BodyHandlers.discarding());
+
+                HttpRequest crumbReq = HttpRequest.newBuilder(URI.create(pair[1]))
+                    .timeout(Duration.ofSeconds(8))
+                    .header("User-Agent", USER_AGENT)
+                    .header("Accept", "text/plain,*/*")
+                    .GET()
+                    .build();
+                HttpResponse<String> crumbResp = httpClient.send(crumbReq, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (crumbResp.statusCode() == 200) {
+                    String body = crumbResp.body().trim();
+                    if (!body.isEmpty() && body.length() < 64 && !body.contains("{") && !body.contains("<")) {
+                        this.crumb = body;
+                        this.crumbLoadedAt = Instant.now();
+                        this.crumbBlocked = false;
+                        log.info("Obtained Yahoo Finance session crumb via {}.", pair[1]);
+                        return this.crumb;
+                    }
+                }
+            } catch (Exception ex) {
+                log.debug("Crumb attempt failed via {}: {}", pair[1], ex.getMessage());
+            }
+        }
+        this.crumb = null;
+        this.crumbLoadedAt = Instant.now();
+        this.crumbBlocked = true;
+        log.warn("Yahoo Finance crumb unavailable on this host; using crumb-free endpoints.");
+        return null;
     }
 
     private HttpResponse<String> sendYahooAuthenticated(String urlWithoutCrumb) throws Exception {
@@ -474,6 +537,9 @@ public class YahooFinanceMarketDataProvider implements MarketDataProvider {
 
         String url = yahooBaseUrl + "/v7/finance/quote?symbols=" + joined;
         HttpResponse<String> response = sendYahooAuthenticated(url);
+        if (response.statusCode() == 401 || response.statusCode() == 403) {
+            throw new CrumbUnauthorizedException("HTTP " + response.statusCode());
+        }
         if (response.statusCode() != 200) {
             throw new IllegalStateException("HTTP " + response.statusCode());
         }
@@ -590,19 +656,30 @@ public class YahooFinanceMarketDataProvider implements MarketDataProvider {
     private Optional<MarketTick> fetchFundamentalsQuote(String inputSymbol) throws Exception {
         String yahooSymbol = inputSymbol.contains(".") ? inputSymbol : inputSymbol + ".NS";
         String displaySymbol = stripNsSuffix(inputSymbol);
-        String encoded = URLEncoder.encode(yahooSymbol, StandardCharsets.UTF_8);
-        String url = yahooBaseUrl + "/v10/finance/quoteSummary/" + encoded
-            + "?modules=assetProfile,summaryDetail,defaultKeyStatistics,financialData,price";
+        if (!crumbBlocked) {
+            String encoded = URLEncoder.encode(yahooSymbol, StandardCharsets.UTF_8);
+            String url = yahooBaseUrl + "/v10/finance/quoteSummary/" + encoded
+                + "?modules=assetProfile,summaryDetail,defaultKeyStatistics,financialData,price";
 
-        HttpResponse<String> response = sendYahooAuthenticated(url);
-        if (response.statusCode() == 404) {
-            return Optional.empty();
+            HttpResponse<String> response = sendYahooAuthenticated(url);
+            if (response.statusCode() == 200) {
+                Optional<MarketTick> parsed = parseQuoteSummaryResponse(displaySymbol, response.body());
+                if (parsed.isPresent()) {
+                    return parsed;
+                }
+            } else if (response.statusCode() == 401 || response.statusCode() == 403) {
+                this.crumbBlocked = true;
+                log.info("Yahoo quoteSummary returned HTTP {}; falling back to crumb-free chart + Screener for {}.",
+                    response.statusCode(), displaySymbol);
+            } else if (response.statusCode() != 404) {
+                log.debug("Yahoo quoteSummary HTTP {} for {}; trying crumb-free fallback.", response.statusCode(), displaySymbol);
+            }
         }
-        if (response.statusCode() != 200) {
-            throw new IllegalStateException("quoteSummary HTTP " + response.statusCode());
-        }
+        return fetchChartAndScreenerFallback(yahooSymbol, displaySymbol);
+    }
 
-        JsonNode root = objectMapper.readTree(response.body());
+    private Optional<MarketTick> parseQuoteSummaryResponse(String displaySymbol, String jsonBody) throws Exception {
+        JsonNode root = objectMapper.readTree(jsonBody);
         JsonNode result = root.path("quoteSummary").path("result");
         if (!result.isArray() || result.isEmpty()) {
             return Optional.empty();
@@ -759,6 +836,291 @@ public class YahooFinanceMarketDataProvider implements MarketDataProvider {
         fundamentalsFetchedAt.put(displaySymbol, Instant.now());
         lastKnown.put(displaySymbol, tick);
         return Optional.of(tick);
+    }
+
+    private List<MarketTick> fetchSparkBatch(List<StockMeta> batch) throws Exception {
+        StringBuilder joined = new StringBuilder();
+        for (int i = 0; i < batch.size(); i++) {
+            if (i > 0) joined.append(',');
+            String sym = batch.get(i).symbol();
+            String yahooSym = sym.contains(".") ? sym : sym + ".NS";
+            joined.append(URLEncoder.encode(yahooSym, StandardCharsets.UTF_8));
+        }
+
+        String path = "/v8/finance/spark?symbols=" + joined + "&range=1d&interval=1d";
+        HttpResponse<String> response = sendCrumbFreeYahoo(path);
+        if (response.statusCode() != 200) {
+            throw new IllegalStateException("Spark HTTP " + response.statusCode());
+        }
+
+        JsonNode root = objectMapper.readTree(response.body());
+        if (!root.isObject()) {
+            return List.of();
+        }
+
+        Instant now = Instant.now();
+        List<MarketTick> ticks = new ArrayList<>(batch.size());
+        Iterator<Map.Entry<String, JsonNode>> fields = root.fields();
+        while (fields.hasNext()) {
+            Map.Entry<String, JsonNode> entry = fields.next();
+            JsonNode node = entry.getValue();
+            if (node == null || !node.isObject()) continue;
+
+            String rawSym = node.path("symbol").asText(entry.getKey());
+            String displaySymbol = stripNsSuffix(rawSym);
+            BigDecimal price = bigDecimalOrNull(node, "fulldayPrice");
+            if (price == null) price = lastNumericElement(node.path("close"));
+            if (price == null) continue;
+
+            BigDecimal previousClose = bigDecimalOrNull(node, "previousClose");
+            if (previousClose == null) previousClose = bigDecimalOrNull(node, "chartPreviousClose");
+            if (previousClose == null) previousClose = price;
+
+            BigDecimal change = bigDecimalOrNull(node, "fulldayChange");
+            if (change == null) change = price.subtract(previousClose).setScale(2, RoundingMode.HALF_UP);
+
+            BigDecimal changePercent = bigDecimalOrNull(node, "fulldayChangePercent");
+            if (changePercent == null) {
+                changePercent = previousClose.signum() == 0
+                    ? BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP)
+                    : change.multiply(BigDecimal.valueOf(100)).divide(previousClose, 2, RoundingMode.HALF_UP);
+            }
+
+            long marketEpoch = lastLongElement(node.path("timestamp"));
+            Instant marketTime = marketEpoch > 0 ? Instant.ofEpochSecond(marketEpoch) : now;
+
+            StockMeta meta = universeBySymbol.get(displaySymbol);
+            MarketTick existing = lastKnown.get(displaySymbol);
+
+            ticks.add(new MarketTick(
+                displaySymbol,
+                meta != null ? meta.name() : (existing != null ? existing.name() : displaySymbol),
+                meta != null ? meta.series() : (existing != null ? existing.series() : ""),
+                meta != null ? meta.isin() : (existing != null ? existing.isin() : ""),
+                existing != null ? existing.exchange() : "NSE",
+                existing != null ? existing.currency() : "INR",
+                existing != null ? existing.sector() : null,
+                existing != null ? existing.industry() : null,
+                price,
+                previousClose,
+                change,
+                changePercent,
+                existing != null ? existing.dayHigh() : null,
+                existing != null ? existing.dayLow() : null,
+                existing != null ? existing.fiftyTwoWeekHigh() : null,
+                existing != null ? existing.fiftyTwoWeekLow() : null,
+                existing != null ? existing.fiftyDayAverage() : null,
+                existing != null ? existing.twoHundredDayAverage() : null,
+                existing != null ? existing.volume() : null,
+                existing != null ? existing.marketCap() : null,
+                existing != null ? existing.trailingPe() : null,
+                existing != null ? existing.forwardPe() : null,
+                existing != null ? existing.sectoralPe() : null,
+                existing != null ? existing.sectoralPeSource() : null,
+                existing != null ? existing.pegRatio() : null,
+                existing != null ? existing.priceToBook() : null,
+                existing != null ? existing.evToEbitda() : null,
+                existing != null ? existing.epsTtm() : null,
+                existing != null ? existing.epsForward() : null,
+                existing != null ? existing.dividendYield() : null,
+                existing != null ? existing.roe() : null,
+                existing != null ? existing.roce() : null,
+                existing != null ? existing.roa() : null,
+                existing != null ? existing.debtToEquity() : null,
+                existing != null ? existing.revenueGrowth() : null,
+                existing != null ? existing.earningsGrowth() : null,
+                existing != null ? existing.currentRatio() : null,
+                existing != null ? existing.freeCashflow() : null,
+                existing != null ? existing.operatingCashflow() : null,
+                existing != null ? existing.netIncome() : null,
+                existing != null ? existing.operatingMargin() : null,
+                existing != null ? existing.profitMargin() : null,
+                existing != null ? existing.heldByInsiders() : null,
+                existing != null ? existing.analystRating() : null,
+                existing != null ? existing.businessSummary() : null,
+                existing != null && existing.fundamentalsLoaded(),
+                existing != null ? existing.signal() : "N/A",
+                existing != null ? existing.score() : null,
+                existing != null ? existing.evaluationMode() : "INSUFFICIENT",
+                marketTime,
+                now,
+                "YAHOO_SPARK"
+            ));
+        }
+        return ticks;
+    }
+
+    private Optional<MarketTick> fetchChartAndScreenerFallback(String yahooSymbol, String displaySymbol) throws Exception {
+        String encoded = URLEncoder.encode(yahooSymbol, StandardCharsets.UTF_8);
+        HttpResponse<String> chartResp = sendCrumbFreeYahoo("/v8/finance/chart/" + encoded + "?interval=1m&range=1d");
+
+        MarketTick existing = lastKnown.get(displaySymbol);
+        StockMeta meta = universeBySymbol.get(displaySymbol);
+
+        BigDecimal price = existing != null ? existing.price() : null;
+        BigDecimal prevClose = existing != null ? existing.previousClose() : null;
+        BigDecimal dayHigh = existing != null ? existing.dayHigh() : null;
+        BigDecimal dayLow = existing != null ? existing.dayLow() : null;
+        BigDecimal high52 = existing != null ? existing.fiftyTwoWeekHigh() : null;
+        BigDecimal low52 = existing != null ? existing.fiftyTwoWeekLow() : null;
+        Long volume = existing != null ? existing.volume() : null;
+        String name = meta != null ? meta.name() : (existing != null ? existing.name() : displaySymbol);
+        String exchange = existing != null ? existing.exchange() : "NSE";
+        String currency = existing != null ? existing.currency() : "INR";
+        Instant marketTime = existing != null ? existing.marketTime() : Instant.now();
+
+        if (chartResp.statusCode() == 200) {
+            JsonNode root = objectMapper.readTree(chartResp.body());
+            JsonNode result = root.path("chart").path("result");
+            if (result.isArray() && !result.isEmpty()) {
+                JsonNode chartMeta = result.get(0).path("meta");
+                BigDecimal p = bigDecimalOrNull(chartMeta, "regularMarketPrice");
+                if (p != null) price = p;
+                BigDecimal pc = bigDecimalOrNull(chartMeta, "previousClose");
+                if (pc == null) pc = bigDecimalOrNull(chartMeta, "chartPreviousClose");
+                if (pc != null) prevClose = pc;
+                if (bigDecimalOrNull(chartMeta, "regularMarketDayHigh") != null) dayHigh = bigDecimalOrNull(chartMeta, "regularMarketDayHigh");
+                if (bigDecimalOrNull(chartMeta, "regularMarketDayLow") != null) dayLow = bigDecimalOrNull(chartMeta, "regularMarketDayLow");
+                if (bigDecimalOrNull(chartMeta, "fiftyTwoWeekHigh") != null) high52 = bigDecimalOrNull(chartMeta, "fiftyTwoWeekHigh");
+                if (bigDecimalOrNull(chartMeta, "fiftyTwoWeekLow") != null) low52 = bigDecimalOrNull(chartMeta, "fiftyTwoWeekLow");
+                if (longOrNull(chartMeta, "regularMarketVolume") != null) volume = longOrNull(chartMeta, "regularMarketVolume");
+                name = textOrDefault(chartMeta, "longName", textOrDefault(chartMeta, "shortName", name));
+                String ex = textOrDefault(chartMeta, "fullExchangeName", textOrDefault(chartMeta, "exchangeName", exchange));
+                exchange = ex.equals("NSI") ? "NSE" : ex;
+                currency = textOrDefault(chartMeta, "currency", currency);
+                long epoch = chartMeta.path("regularMarketTime").asLong(0L);
+                if (epoch > 0) marketTime = Instant.ofEpochSecond(epoch);
+            }
+        }
+
+        if (price == null) {
+            return Optional.empty();
+        }
+        if (prevClose == null) {
+            prevClose = price;
+        }
+        BigDecimal change = price.subtract(prevClose).setScale(2, RoundingMode.HALF_UP);
+        BigDecimal changePct = prevClose.signum() == 0
+            ? BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP)
+            : change.multiply(BigDecimal.valueOf(100)).divide(prevClose, 2, RoundingMode.HALF_UP);
+
+        Optional<ScreenerFallbackClient.ScreenerMetrics> screenerOpt = screenerClient.fetch(displaySymbol, price);
+        ScreenerFallbackClient.ScreenerMetrics sm = screenerOpt.orElse(null);
+
+        String dbSector = holdingRepository.findBySymbolIgnoreCase(displaySymbol)
+            .map(HoldingEntity::getSector)
+            .orElse(null);
+        String sector = existing != null && existing.sector() != null ? existing.sector() : dbSector;
+
+        boolean hasFundamentals = sm != null || (existing != null && existing.fundamentalsLoaded());
+
+        MarketTick tick = new MarketTick(
+            displaySymbol,
+            name,
+            meta != null ? meta.series() : (existing != null ? existing.series() : ""),
+            meta != null ? meta.isin() : (existing != null ? existing.isin() : ""),
+            exchange,
+            currency,
+            sector,
+            existing != null ? existing.industry() : null,
+            price,
+            prevClose,
+            change,
+            changePct,
+            dayHigh,
+            dayLow,
+            high52,
+            low52,
+            existing != null ? existing.fiftyDayAverage() : null,
+            existing != null ? existing.twoHundredDayAverage() : null,
+            volume,
+            sm != null && sm.marketCap() != null ? sm.marketCap() : (existing != null ? existing.marketCap() : null),
+            sm != null && sm.trailingPe() != null ? sm.trailingPe() : (existing != null ? existing.trailingPe() : null),
+            existing != null ? existing.forwardPe() : null,
+            existing != null ? existing.sectoralPe() : null,
+            existing != null ? existing.sectoralPeSource() : null,
+            existing != null ? existing.pegRatio() : null,
+            sm != null && sm.priceToBook() != null ? sm.priceToBook() : (existing != null ? existing.priceToBook() : null),
+            existing != null ? existing.evToEbitda() : null,
+            existing != null ? existing.epsTtm() : null,
+            existing != null ? existing.epsForward() : null,
+            sm != null && sm.dividendYield() != null ? sm.dividendYield() : (existing != null ? existing.dividendYield() : null),
+            sm != null && sm.roe() != null ? sm.roe() : (existing != null ? existing.roe() : null),
+            sm != null && sm.roce() != null ? sm.roce() : (existing != null ? existing.roce() : null),
+            existing != null ? existing.roa() : null,
+            existing != null ? existing.debtToEquity() : null,
+            sm != null && sm.revenueGrowth() != null ? sm.revenueGrowth() : (existing != null ? existing.revenueGrowth() : null),
+            sm != null && sm.earningsGrowth() != null ? sm.earningsGrowth() : (existing != null ? existing.earningsGrowth() : null),
+            existing != null ? existing.currentRatio() : null,
+            existing != null ? existing.freeCashflow() : null,
+            existing != null ? existing.operatingCashflow() : null,
+            existing != null ? existing.netIncome() : null,
+            existing != null ? existing.operatingMargin() : null,
+            existing != null ? existing.profitMargin() : null,
+            sm != null && sm.heldByInsiders() != null ? sm.heldByInsiders() : (existing != null ? existing.heldByInsiders() : null),
+            existing != null ? existing.analystRating() : null,
+            existing != null ? existing.businessSummary() : null,
+            hasFundamentals,
+            existing != null ? existing.signal() : "N/A",
+            existing != null ? existing.score() : null,
+            hasFundamentals ? "FUNDAMENTAL" : "INSUFFICIENT",
+            marketTime,
+            Instant.now(),
+            sm != null ? "YAHOO_CHART+SCREENER" : "YAHOO_CHART"
+        );
+
+        fundamentalsFetchedAt.put(displaySymbol, Instant.now());
+        lastKnown.put(displaySymbol, tick);
+        return Optional.of(tick);
+    }
+
+    private HttpResponse<String> sendCrumbFreeYahoo(String pathAndQuery) throws Exception {
+        String[] hosts = new String[]{"https://query2.finance.yahoo.com", yahooBaseUrl};
+        HttpResponse<String> lastResp = null;
+        for (String host : hosts) {
+            HttpRequest req = HttpRequest.newBuilder(URI.create(host + pathAndQuery))
+                .timeout(Duration.ofSeconds(10))
+                .header("User-Agent", USER_AGENT)
+                .header("Accept", "application/json")
+                .GET()
+                .build();
+            lastResp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (lastResp.statusCode() == 200) {
+                return lastResp;
+            }
+            if (lastResp.statusCode() == 429) {
+                Thread.sleep(1200L);
+            }
+        }
+        return lastResp;
+    }
+
+    private static BigDecimal lastNumericElement(JsonNode array) {
+        if (!array.isArray()) return null;
+        for (int i = array.size() - 1; i >= 0; i--) {
+            JsonNode item = array.get(i);
+            if (item != null && item.isNumber()) {
+                return BigDecimal.valueOf(item.asDouble()).setScale(2, RoundingMode.HALF_UP);
+            }
+        }
+        return null;
+    }
+
+    private static long lastLongElement(JsonNode array) {
+        if (!array.isArray()) return 0L;
+        for (int i = array.size() - 1; i >= 0; i--) {
+            JsonNode item = array.get(i);
+            if (item != null && item.isNumber()) {
+                return item.asLong();
+            }
+        }
+        return 0L;
+    }
+
+    private static final class CrumbUnauthorizedException extends RuntimeException {
+        CrumbUnauthorizedException(String message) {
+            super(message);
+        }
     }
 
     private synchronized void ensureUniverseLoaded() {
