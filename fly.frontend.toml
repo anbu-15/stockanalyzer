@@ -1,0 +1,16 @@
+app = "livetrade-frontend"
+primary_region = "sin"
+
+[build]
+  dockerfile = "frontend/Dockerfile"
+
+[http_service]
+  internal_port = 80
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+[env]
+  PORT = "80"
+  BACKEND_URL = "https://livetrade-backend.fly.dev"
