@@ -135,7 +135,96 @@ type ApiStatus = {
   error: string | null;
 };
 
-type TabKey = 'holdings' | 'all';
+type TabKey = 'holdings' | 'all' | 'suggestions';
+type SuggestionFilter = 'all' | 'after_tax' | 'buy_now' | 'wait_dip' | 'sell' | 'holdings' | 'unavailable';
+type SuggestionSortMode = 'status' | 'best_after_tax';
+
+type TradeSuggestion = {
+  symbol: string;
+  companyName: string | null;
+  sector: string | null;
+  inHoldings: boolean;
+  actionStatus:
+  | 'BUY_NOW'
+  | 'WAIT_FOR_BUY_DIP'
+  | 'SELL_TARGET_REACHED'
+  | 'STOP_LOSS_HIT'
+  | 'LOW_RISK_REWARD'
+  | 'DATA_UNAVAILABLE';
+  actionSummary: string;
+  currentPrice: number | null;
+  previousClose: number | null;
+  changePercent: number | null;
+  buyAtPrice: number | null;
+  buyZoneLow: number | null;
+  buyZoneHigh: number | null;
+  sellAtPrice: number | null;
+  stopLossPrice: number | null;
+  upsideToSellPercent: number | null;
+  downsideToBuyPercent: number | null;
+  riskRewardRatio: number | null;
+  minProfitableQty: number | null;
+  minInvestmentAmount: number | null;
+  estChargesAtMinQty: number | null;
+  estGrossProfitAtMinQty: number | null;
+  estNetProfitAtMinQty: number | null;
+  chargeBreakdownNote: string | null;
+  estTradingDaysToTarget: number | null;
+  maxAfterTaxReturnPct: number | null;
+  minQtyFor2PctAfterTax: number | null;
+  minInvestFor2PctAfterTax: number | null;
+  estStcgTaxAt2PctQty: number | null;
+  estNetProfitAfterTaxAt2PctQty: number | null;
+  estNetReturnAfterTaxPct: number | null;
+  meetsMin2PctAfterTax: boolean;
+  sma20: number | null;
+  sma50: number | null;
+  sma200: number | null;
+  atr14: number | null;
+  vwap: number | null;
+  week52Low: number | null;
+  week52High: number | null;
+  technicalSupport: number | null;
+  technicalResistance: number | null;
+  analystTargetMean: number | null;
+  analystTargetLow: number | null;
+  analystTargetHigh: number | null;
+  analystOpinions: number | null;
+  peFairValueTarget: number | null;
+  symbolPe: number | null;
+  sectorPe: number | null;
+  buyBasis: string | null;
+  sellBasis: string | null;
+  stopLossBasis: string | null;
+  priceSource: string | null;
+  priceMarketTime: string | null;
+  priceFetchedAt: string | null;
+  priceStale: boolean;
+  historySource: string | null;
+  historyCandleCount: number | null;
+  historyLastCandleDate: string | null;
+  historyFetchedAt: string | null;
+  historyStale: boolean;
+  targetConsensusSource: string | null;
+  targetConsensusFetchedAt: string | null;
+  officialReferences: string[];
+  sourceFailures: string[];
+  unavailableReason: string | null;
+};
+
+type SuggestionsResponse = {
+  items: TradeSuggestion[];
+  totalCount: number;
+  buyNowCount: number;
+  waitDipCount: number;
+  sellReachedCount: number;
+  stopHitCount: number;
+  unavailableCount: number;
+  lastRefreshedAt: string | null;
+  refreshing: boolean;
+  meets2PctAfterTaxCount?: number;
+  officialReferences: string[];
+};
 type ThemeMode = 'dark' | 'light';
 type AuthPhase = 'checking' | 'locked' | 'ready';
 type BeforeInstallPromptEvent = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> };
@@ -219,6 +308,15 @@ const signalClass = (signal: string | undefined) => {
   return 'sig sig-na';
 };
 
+const suggestionStatusMeta = (status: TradeSuggestion['actionStatus']) => {
+  if (status === 'BUY_NOW') return { label: 'BUY NOW', cls: 'sig sig-buy' };
+  if (status === 'SELL_TARGET_REACHED') return { label: 'SELL TARGET HIT', cls: 'sig sig-sell' };
+  if (status === 'STOP_LOSS_HIT') return { label: 'STOP LOSS HIT', cls: 'sig sig-sell' };
+  if (status === 'WAIT_FOR_BUY_DIP') return { label: 'WAIT FOR DIP', cls: 'sig sig-hold' };
+  if (status === 'LOW_RISK_REWARD') return { label: 'LOW R:R (< 1.5)', cls: 'sig sig-na' };
+  return { label: 'DATA UNAVAILABLE', cls: 'sig sig-na' };
+};
+
 const statusGlyph = (status: CheckItem['status']) => {
   if (status === 'PASS') return '✔';
   if (status === 'WARN') return '~';
@@ -251,7 +349,7 @@ const getInitialTheme = (): ThemeMode => {
     const saved = window.localStorage.getItem('livetrade-theme');
     if (saved === 'light' || saved === 'dark') return saved;
     if (window.matchMedia?.('(prefers-color-scheme: light)').matches) return 'light';
-  } catch {}
+  } catch { }
   return 'dark';
 };
 
@@ -306,6 +404,132 @@ export default function App() {
   const [unreadNewsIds, setUnreadNewsIds] = useState<Record<string, boolean>>({});
   const [toastAlert, setToastAlert] = useState<NewsAlert | null>(null);
 
+  // Buy/Sell price suggestions
+  const [suggestions, setSuggestions] = useState<TradeSuggestion[]>([]);
+  const [suggestionsMeta, setSuggestionsMeta] = useState<Omit<SuggestionsResponse, 'items'> | null>(null);
+  const [suggestionsLoading, setSuggestionsLoading] = useState(false);
+  const [suggestionsError, setSuggestionsError] = useState<string | null>(null);
+  const [suggestionFilter, setSuggestionFilter] = useState<SuggestionFilter>('all');
+  const [suggestionLookup, setSuggestionLookup] = useState('');
+  const [suggestionLookupBusy, setSuggestionLookupBusy] = useState(false);
+  const [selectedSuggestion, setSelectedSuggestion] = useState<TradeSuggestion | null>(null);
+  const [suggestionSort, setSuggestionSort] = useState<SuggestionSortMode>('best_after_tax');
+  const [dpChargeInput, setDpChargeInput] = useState('15.34');
+  const [stcgTaxInput, setStcgTaxInput] = useState('20.8');
+  const [minTargetPctInput, setMinTargetPctInput] = useState('2.0');
+  const [budgetInput, setBudgetInput] = useState('');
+
+  const STAT_BUY_RATE = 0.001 + 0.00015 + 0.0000317 * 1.18;
+  const STAT_SELL_RATE = 0.001 + 0.0000317 * 1.18;
+
+  const parsedDpCharge = (() => {
+    const v = Number(dpChargeInput);
+    return Number.isFinite(v) && v >= 0 ? v : 15.34;
+  })();
+
+  const parsedStcgRate = (() => {
+    const v = Number(stcgTaxInput);
+    return Number.isFinite(v) && v >= 0 && v < 100 ? v / 100 : 0.208;
+  })();
+
+  const parsedMinTargetFraction = (() => {
+    const v = Number(minTargetPctInput);
+    return Number.isFinite(v) && v >= 0 ? v / 100 : 0.02;
+  })();
+
+  const parsedBudget = (() => {
+    const v = Number(budgetInput);
+    return budgetInput.trim() !== '' && Number.isFinite(v) && v > 0 ? v : null;
+  })();
+
+  const computeInvestmentPlan = (buy: number | null, sell: number | null) => {
+    if (buy == null || sell == null || buy <= 0 || sell <= buy) {
+      return null;
+    }
+    const perShareVar = buy * STAT_BUY_RATE + sell * STAT_SELL_RATE;
+    const perSharePreTaxBeforeDp = sell - buy - perShareVar;
+    if (perSharePreTaxBeforeDp <= 0) {
+      return { unprofitable: true as const, maxAfterTaxPct: 0 };
+    }
+    const capitalPerShare = buy * (1 + STAT_BUY_RATE);
+    const marginalAfterTaxPerShare = perSharePreTaxBeforeDp * (1 - parsedStcgRate);
+    const maxAfterTaxPct = (marginalAfterTaxPerShare / capitalPerShare) * 100;
+
+    // 1. Minimum shares for any positive net profit
+    const minQty = Math.floor(parsedDpCharge / perSharePreTaxBeforeDp) + 1;
+    const minInvest = minQty * buy;
+    const minCharges = minQty * perShareVar + parsedDpCharge;
+    const minPreTax = minQty * (sell - buy) - minCharges;
+    const minTax = Math.max(0, minPreTax * parsedStcgRate);
+    const minNetAfterTax = minPreTax - minTax;
+
+    // 2. Minimum shares to reach >= Min Target % (e.g. 2%) AFTER tax + fees
+    const requiredProfitPerShare = parsedMinTargetFraction * capitalPerShare;
+    let targetQty: number | null = null;
+    let targetInvest: number | null = null;
+    let targetCharges: number | null = null;
+    let targetTax: number | null = null;
+    let targetNetAfterTax: number | null = null;
+    let targetNetAfterTaxPct: number | null = null;
+    const meetsTarget = marginalAfterTaxPerShare > requiredProfitPerShare;
+    if (meetsTarget) {
+      const surplusPerShare = marginalAfterTaxPerShare - requiredProfitPerShare;
+      const fixedTaxedDp = parsedDpCharge * (1 - parsedStcgRate);
+      let q = Math.max(1, Math.ceil(fixedTaxedDp / surplusPerShare));
+      while (q < 1_000_000) {
+        const pt = q * perSharePreTaxBeforeDp - parsedDpCharge;
+        if (pt > 0 && (pt * (1 - parsedStcgRate)) / (q * capitalPerShare) >= parsedMinTargetFraction) {
+          break;
+        }
+        q++;
+      }
+      targetQty = q;
+      targetInvest = q * buy;
+      targetCharges = q * perShareVar + parsedDpCharge;
+      const pt = q * (sell - buy) - targetCharges;
+      targetTax = Math.max(0, pt * parsedStcgRate);
+      targetNetAfterTax = pt - targetTax;
+      targetNetAfterTaxPct = (targetNetAfterTax / (q * capitalPerShare)) * 100;
+    }
+
+    // 3. Optional User Budget preview
+    let budgetQty: number | null = null;
+    let budgetInvest: number | null = null;
+    let budgetTax: number | null = null;
+    let budgetNetAfterTax: number | null = null;
+    let budgetNetAfterTaxPct: number | null = null;
+    if (parsedBudget != null) {
+      budgetQty = Math.floor(parsedBudget / buy);
+      if (budgetQty > 0) {
+        budgetInvest = budgetQty * buy;
+        const bPreTax = budgetQty * perSharePreTaxBeforeDp - parsedDpCharge;
+        budgetTax = bPreTax > 0 ? bPreTax * parsedStcgRate : 0;
+        budgetNetAfterTax = bPreTax - budgetTax;
+        budgetNetAfterTaxPct = (budgetNetAfterTax / (budgetQty * capitalPerShare)) * 100;
+      }
+    }
+    return {
+      unprofitable: false as const,
+      maxAfterTaxPct,
+      minQty,
+      minInvest,
+      minCharges,
+      minNetAfterTax,
+      meetsTarget,
+      targetQty,
+      targetInvest,
+      targetCharges,
+      targetTax,
+      targetNetAfterTax,
+      targetNetAfterTaxPct,
+      budgetQty,
+      budgetInvest,
+      budgetTax,
+      budgetNetAfterTax,
+      budgetNetAfterTaxPct,
+    };
+  };
+
   const pendingBatchRef = useRef<Tick[]>([]);
   const seenNewsRef = useRef<Set<string>>(new Set());
 
@@ -317,7 +541,7 @@ export default function App() {
     }
     try {
       window.localStorage.setItem('livetrade-theme', theme);
-    } catch {}
+    } catch { }
   }, [theme]);
 
   useEffect(() => {
@@ -378,7 +602,7 @@ export default function App() {
           return r.json();
         })
         .then((s: ApiStatus | null) => { if (s) setStatus(s); })
-        .catch(() => {});
+        .catch(() => { });
 
     const loadInitialTicks = () =>
       apiFetch('/api/ticks')
@@ -397,7 +621,7 @@ export default function App() {
             });
           }
         })
-        .catch(() => {});
+        .catch(() => { });
 
     const loadInitialNews = () =>
       apiFetch('/api/news')
@@ -420,7 +644,7 @@ export default function App() {
             setUnreadNewsIds(unread);
           }
         })
-        .catch(() => {});
+        .catch(() => { });
 
     loadHoldings();
     loadStatus();
@@ -496,6 +720,113 @@ export default function App() {
       client.deactivate();
     };
   }, [authPhase]);
+
+  const loadSuggestions = async (forceRefresh = false) => {
+    setSuggestionsLoading(true);
+    setSuggestionsError(null);
+    try {
+      const resp = await apiFetch(forceRefresh ? '/api/suggestions/refresh' : '/api/suggestions', {
+        method: forceRefresh ? 'POST' : 'GET',
+      });
+      if (resp.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        setSuggestionsError(err?.error ?? `Data unavailable (HTTP ${resp.status})`);
+        return;
+      }
+      const data = (await resp.json()) as SuggestionsResponse;
+      setSuggestions(Array.isArray(data.items) ? data.items : []);
+      const { items: _ignored, ...rest } = data;
+      setSuggestionsMeta(rest);
+    } catch {
+      setSuggestionsError('Data unavailable — unable to reach /api/suggestions backend endpoint.');
+    } finally {
+      setSuggestionsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (authPhase === 'ready' && activeTab === 'suggestions' && suggestions.length === 0 && !suggestionsLoading) {
+      loadSuggestions(false);
+    }
+  }, [authPhase, activeTab]);
+
+  const lookupSymbolSuggestion = async (e: FormEvent) => {
+    e.preventDefault();
+    const sym = suggestionLookup.trim().toUpperCase();
+    if (!sym) return;
+    setSuggestionLookupBusy(true);
+    setSuggestionsError(null);
+    try {
+      const resp = await apiFetch(`/api/suggestions/${encodeURIComponent(sym)}`);
+      if (resp.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const payload = await resp.json().catch(() => null);
+      if (!resp.ok || !payload) {
+        setSuggestionsError(payload?.error ?? `Data unavailable for ${sym} (HTTP ${resp.status}).`);
+        return;
+      }
+      const item = payload as TradeSuggestion;
+      setSuggestions((prev) => [item, ...prev.filter((x) => x.symbol !== item.symbol)]);
+      setSelectedSuggestion(item);
+      setSuggestionLookup('');
+    } catch {
+      setSuggestionsError(`Data unavailable for ${sym} — network error while fetching official sources.`);
+    } finally {
+      setSuggestionLookupBusy(false);
+    }
+  };
+
+  const afterTaxQualifiedCount = useMemo(
+    () =>
+      suggestions.filter((s) => {
+        const p = computeInvestmentPlan(s.buyAtPrice, s.sellAtPrice);
+        return p != null && !p.unprofitable && p.meetsTarget;
+      }).length,
+    [suggestions, parsedDpCharge, parsedStcgRate, parsedMinTargetFraction]
+  );
+
+  const filteredSuggestions = useMemo(() => {
+    const q = suggestionLookup.trim().toLowerCase();
+    const list = suggestions.filter((s) => {
+      if (suggestionFilter === 'after_tax') {
+        const p = computeInvestmentPlan(s.buyAtPrice, s.sellAtPrice);
+        if (!p || p.unprofitable || !p.meetsTarget) return false;
+      }
+      if (suggestionFilter === 'buy_now' && s.actionStatus !== 'BUY_NOW') return false;
+      if (suggestionFilter === 'wait_dip' && s.actionStatus !== 'WAIT_FOR_BUY_DIP') return false;
+      if (
+        suggestionFilter === 'sell' &&
+        s.actionStatus !== 'SELL_TARGET_REACHED' &&
+        s.actionStatus !== 'STOP_LOSS_HIT'
+      ) {
+        return false;
+      }
+      if (suggestionFilter === 'holdings' && !s.inHoldings) return false;
+      if (suggestionFilter === 'unavailable' && s.actionStatus !== 'DATA_UNAVAILABLE') return false;
+      if (!q) return true;
+      return (
+        s.symbol.toLowerCase().includes(q) ||
+        (s.companyName && s.companyName.toLowerCase().includes(q)) ||
+        (s.sector && s.sector.toLowerCase().includes(q))
+      );
+    });
+    if (suggestionSort === 'best_after_tax') {
+      return [...list].sort((a, b) => {
+        const pa = computeInvestmentPlan(a.buyAtPrice, a.sellAtPrice);
+        const pb = computeInvestmentPlan(b.buyAtPrice, b.sellAtPrice);
+        const av = pa && !pa.unprofitable ? pa.maxAfterTaxPct : -999;
+        const bv = pb && !pb.unprofitable ? pb.maxAfterTaxPct : -999;
+        return bv - av;
+      });
+    }
+    return list;
+  }, [suggestions, suggestionFilter, suggestionLookup, suggestionSort, parsedDpCharge, parsedStcgRate, parsedMinTargetFraction]);
 
   const confirmedHoldings = useMemo(
     () => holdings.filter((h) => h.confirmed && h.qty != null && h.avgBuyPrice != null),
@@ -777,7 +1108,7 @@ export default function App() {
       if (resp.ok) {
         await loadHoldings();
       }
-    } catch {}
+    } catch { }
   };
 
   const openNewsDrawer = () => {
@@ -857,7 +1188,7 @@ export default function App() {
   };
 
   const handleLock = async () => {
-    await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => { });
     setStoredToken(null);
     setConnected(false);
     setAuthPhase('locked');
@@ -866,7 +1197,7 @@ export default function App() {
   const triggerInstall = async () => {
     if (!installPrompt) return;
     await installPrompt.prompt();
-    await installPrompt.userChoice.catch(() => {});
+    await installPrompt.userChoice.catch(() => { });
     setInstallPrompt(null);
   };
 
@@ -1011,6 +1342,18 @@ export default function App() {
           <span className="tab-count">
             {loadedCount > 0 ? loadedCount.toLocaleString('en-IN') : totalUniverse || '…'}
           </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'suggestions'}
+          className={activeTab === 'suggestions' ? 'tab active' : 'tab'}
+          onClick={() => setActiveTab('suggestions')}
+        >
+          Buy / Sell Targets{' '}
+          {suggestionsMeta && (
+            <span className="tab-count">{suggestionsMeta.buyNowCount + suggestionsMeta.sellReachedCount}</span>
+          )}
         </button>
       </nav>
 
@@ -1215,7 +1558,7 @@ export default function App() {
             </section>
           )}
         </>
-      ) : (
+      ) : activeTab === 'all' ? (
         <>
           <section className="notice info">
             <strong>Scoring:</strong> Evaluates Financial Quality (ROE, ROCE est., Debt/Equity, Sales &amp; Profit Growth,
@@ -1459,6 +1802,379 @@ export default function App() {
             )}
           </section>
         </>
+      ) : (
+        <>
+          <section className="notice info">
+            <strong>Official Methodology:</strong> Entry (Buy), Profit Target (Sell), and Stop-Loss levels are computed strictly
+            from real 1Y daily OHLCV candles, exchange quotes, and institutional consensus using frameworks from{' '}
+            <strong>SEBI Investor Education</strong> (<code>investor.sebi.gov.in</code>),{' '}
+            <strong>Zerodha Varsity</strong> (Swing S&amp;R &amp; minimum 1:1.5 Risk-Reward),{' '}
+            <strong>CFA Institute</strong> (EPS × Sector P/E relative valuation),{' '}
+            <strong>NSE India</strong> (<code>nseindia.com</code>), and <strong>Yahoo Finance</strong>. Never guessed when sources fail.
+          </section>
+
+          {suggestionsError && <section className="notice warn">{suggestionsError}</section>}
+
+          <section className="summary">
+            <article>
+              <label>BUY ZONE ACTIVE</label>
+              <strong className="up">{suggestionsMeta?.buyNowCount ?? 0}</strong>
+              <small>LTP near Support &amp; R:R ≥ 1.5:1</small>
+            </article>
+            <article>
+              <label>WAIT FOR BUY DIP</label>
+              <strong className="amber">{suggestionsMeta?.waitDipCount ?? 0}</strong>
+              <small>Track pullback to Buy Support</small>
+            </article>
+            <article>
+              <label>SELL TARGET / EXIT HIT</label>
+              <strong className="down">
+                {(suggestionsMeta?.sellReachedCount ?? 0) + (suggestionsMeta?.stopHitCount ?? 0)}
+              </strong>
+              <small>
+                {suggestionsMeta?.sellReachedCount ?? 0} Target hit · {suggestionsMeta?.stopHitCount ?? 0} Stop-Loss
+              </small>
+            </article>
+            <article>
+              <label>LAST OFFICIAL SYNC</label>
+              <strong>{suggestions.length} stocks</strong>
+              <small>
+                {suggestionsMeta?.lastRefreshedAt
+                  ? `${formatMarketTime(suggestionsMeta.lastRefreshedAt)} IST`
+                  : suggestionsLoading
+                    ? 'Querying NSE India & Yahoo Finance…'
+                    : 'Click Refresh Targets'}
+              </small>
+            </article>
+          </section>
+
+          <section className="panel">
+            <div className="panelhead">
+              <div>
+                <h2>Buy at Price &amp; Sell Target Suggestions ({filteredSuggestions.length})</h2>
+                <p>
+                  Every price displays its real source &amp; timestamp; delayed/cached values are marked <code>STALE</code>. Click a row
+                  for methodology &amp; fallback logs.
+                </p>
+              </div>
+              <div className="controls">
+                <form className="sug-lookup-form" onSubmit={lookupSymbolSuggestion}>
+                  <input
+                    className="search"
+                    type="text"
+                    placeholder="Lookup / filter NSE symbol (e.g. TCS, BEL)…"
+                    value={suggestionLookup}
+                    onChange={(e) => setSuggestionLookup(e.target.value)}
+                    aria-label="Lookup NSE symbol for target price"
+                  />
+                  <button type="submit" className="btn-secondary" disabled={suggestionLookupBusy || !suggestionLookup.trim()}>
+                    {suggestionLookupBusy ? 'Fetching…' : 'Analyze Symbol'}
+                  </button>
+                </form>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={suggestionsLoading}
+                  onClick={() => loadSuggestions(true)}
+                >
+                  {suggestionsLoading ? 'Refreshing…' : '↻ Refresh Targets'}
+                </button>
+              </div>
+            </div>
+
+            <div className="toolbar">
+              <div className="filters">
+                {([
+                  ['all', `All (${suggestions.length})`],
+                  ['after_tax', `≥ ${minTargetPctInput || '2'}% After Tax (${afterTaxQualifiedCount})`],
+                  ['buy_now', `BUY NOW (${suggestionsMeta?.buyNowCount ?? 0})`],
+                  ['wait_dip', `Wait for Dip (${suggestionsMeta?.waitDipCount ?? 0})`],
+                  ['sell', `Sell / Stop Hit (${(suggestionsMeta?.sellReachedCount ?? 0) + (suggestionsMeta?.stopHitCount ?? 0)})`],
+                  ['holdings', 'My Holdings'],
+                  ['unavailable', `Data Unavailable (${suggestionsMeta?.unavailableCount ?? 0})`],
+                ] as [SuggestionFilter, string][]).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    className={suggestionFilter === key ? 'pill active' : 'pill'}
+                    onClick={() => setSuggestionFilter(key)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className="calc-inputs">
+                <button
+                  type="button"
+                  className={suggestionSort === 'best_after_tax' ? 'pill active' : 'pill'}
+                  onClick={() => setSuggestionSort((m) => (m === 'best_after_tax' ? 'status' : 'best_after_tax'))}
+                  title="Sort by highest net return % after fees and STCG tax"
+                >
+                  {suggestionSort === 'best_after_tax' ? '↓ Best After-Tax %' : 'Sort: Status'}
+                </button>
+                <label className="mini-input">
+                  <span>Min %</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.5"
+                    value={minTargetPctInput}
+                    onChange={(e) => setMinTargetPctInput(e.target.value)}
+                    title="Minimum net return % required AFTER statutory charges & STCG tax"
+                  />
+                </label>
+                <label className="mini-input">
+                  <span>STCG %</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="50"
+                    step="0.1"
+                    value={stcgTaxInput}
+                    onChange={(e) => setStcgTaxInput(e.target.value)}
+                    title="India Sec 111A Short-Term Capital Gains tax (20% + 4% Cess = 20.8%)"
+                  />
+                </label>
+                <label className="mini-input">
+                  <span>DP Sell ₹</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={dpChargeInput}
+                    onChange={(e) => setDpChargeInput(e.target.value)}
+                    title="Depository Participant sell charge per scrip/day (default ₹15.34 = ₹13 + 18% GST)"
+                  />
+                </label>
+                <label className="mini-input">
+                  <span>Budget ₹</span>
+                  <input
+                    type="number"
+                    min="1"
+                    step="100"
+                    placeholder="Optional"
+                    value={budgetInput}
+                    onChange={(e) => setBudgetInput(e.target.value)}
+                    title="Optional investment budget to preview exact shares & net profit after tax"
+                  />
+                </label>
+              </div>
+            </div>
+
+            <div className="tablewrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Instrument</th>
+                    <th>Action Signal</th>
+                    <th>Live LTP (Source &amp; Time)</th>
+                    <th>Buy At Price</th>
+                    <th>Sell Target Price</th>
+                    <th>Min Invest (≥ {minTargetPctInput || '2'}% After Tax)</th>
+                    <th>Stop-Loss &amp; R:R</th>
+                    <th>Official Consensus / P/E FV</th>
+                    <th>History Anchors (DMA / ATR)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {suggestionsLoading && suggestions.length === 0 ? (
+                    <tr>
+                      <td colSpan={9} className="empty">
+                        Fetching live quotes &amp; 1-year daily OHLCV candles from NSE India &amp; Yahoo Finance…
+                      </td>
+                    </tr>
+                  ) : filteredSuggestions.length === 0 ? (
+                    <tr>
+                      <td colSpan={9} className="empty">
+                        {suggestions.length === 0
+                          ? 'Data unavailable — click "Refresh Targets" or type any NSE symbol above.'
+                          : 'No stocks match the selected filter.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredSuggestions.map((s) => {
+                      const badge = suggestionStatusMeta(s.actionStatus);
+                      const plan = computeInvestmentPlan(s.buyAtPrice, s.sellAtPrice);
+                      return (
+                        <tr key={s.symbol} className="clickable" onClick={() => setSelectedSuggestion(s)}>
+                          <td>
+                            <div className="sym-row">
+                              <b>{s.symbol}</b>
+                              {s.inHoldings && <span className="holding-pill">HOLDING</span>}
+                            </div>
+                            <small className="company">
+                              {s.companyName ?? 'Name unavailable'}
+                              {s.sector ? ` · ${s.sector}` : ''}
+                            </small>
+                          </td>
+                          <td>
+                            <span className={badge.cls}>{badge.label}</span>
+                            {s.unavailableReason && <small className="sub down">{s.unavailableReason}</small>}
+                          </td>
+                          <td>
+                            {s.currentPrice != null ? (
+                              <>
+                                <div className="sym-row">
+                                  <span className="price">{formatPrice(s.currentPrice)}</span>
+                                  {s.priceStale && <span className="stale-tag">STALE</span>}
+                                </div>
+                                {s.changePercent != null && (
+                                  <small className={s.changePercent >= 0 ? 'sub up' : 'sub down'}>
+                                    {s.changePercent >= 0 ? '+' : ''}
+                                    {s.changePercent.toFixed(2)}%
+                                  </small>
+                                )}
+                                <small className="meta-sub">
+                                  {s.priceSource ?? 'Unknown source'} ·{' '}
+                                  {formatMarketTime(s.priceMarketTime ?? s.priceFetchedAt)}
+                                </small>
+                              </>
+                            ) : (
+                              <span className="down">Data unavailable</span>
+                            )}
+                          </td>
+                          <td>
+                            {s.buyAtPrice != null ? (
+                              <>
+                                <strong className="up">{formatPrice(s.buyAtPrice)}</strong>
+                                {s.buyZoneLow != null && s.buyZoneHigh != null && (
+                                  <small className="sub">
+                                    Zone: {formatPrice(s.buyZoneLow)} – {formatPrice(s.buyZoneHigh)}
+                                  </small>
+                                )}
+                                {s.downsideToBuyPercent != null && (
+                                  <small className="meta-sub">
+                                    {s.downsideToBuyPercent >= 0 ? '+' : ''}
+                                    {s.downsideToBuyPercent.toFixed(1)}% vs LTP
+                                  </small>
+                                )}
+                              </>
+                            ) : (
+                              <span className="down">Data unavailable</span>
+                            )}
+                          </td>
+                          <td>
+                            {s.sellAtPrice != null ? (
+                              <>
+                                <strong className="price">{formatPrice(s.sellAtPrice)}</strong>
+                                {s.upsideToSellPercent != null && (
+                                  <small className={s.upsideToSellPercent > 0 ? 'sub up' : 'sub down'}>
+                                    {s.upsideToSellPercent >= 0 ? '+' : ''}
+                                    {s.upsideToSellPercent.toFixed(1)}% vs LTP
+                                  </small>
+                                )}
+                                <small className="meta-sub">
+                                  {s.sellBasis ?? s.historySource ?? ''}
+                                </small>
+                              </>
+                            ) : (
+                              <span className="down">Data unavailable</span>
+                            )}
+                          </td>
+                          <td>
+                            {plan && !plan.unprofitable ? (
+                              <>
+                                {plan.meetsTarget && plan.targetInvest != null ? (
+                                  <>
+                                    <strong className="price">{formatPrice(plan.targetInvest)}</strong>
+                                    <small className="sub up">
+                                      {plan.targetQty} {plan.targetQty === 1 ? 'share' : 'shares'} → Net{' '}
+                                      +{formatPrice(plan.targetNetAfterTax)} (+{plan.targetNetAfterTaxPct?.toFixed(2)}% after tax)
+                                    </small>
+                                    <small className="meta-sub">
+                                      Fees {formatPrice(plan.targetCharges)} + STCG Tax {formatPrice(plan.targetTax)} · Max{' '}
+                                      +{plan.maxAfterTaxPct.toFixed(2)}%
+                                    </small>
+                                  </>
+                                ) : (
+                                  <>
+                                    <span className="amber">Below {minTargetPctInput || '2'}% after tax</span>
+                                    <small className="sub">
+                                      Max possible: +{plan.maxAfterTaxPct.toFixed(2)}% after {stcgTaxInput || '20.8'}% STCG + fees
+                                    </small>
+                                    <small className="meta-sub">
+                                      Break-even min: {plan.minQty} sh ({formatPrice(plan.minInvest)})
+                                    </small>
+                                  </>
+                                )}
+                                {parsedBudget != null && (
+                                  <small className={plan.budgetNetAfterTaxPct != null && plan.budgetNetAfterTaxPct >= parsedMinTargetFraction * 100 ? 'meta-sub up' : 'meta-sub amber'}>
+                                    {plan.budgetQty && plan.budgetQty > 0
+                                      ? `Budget: ${plan.budgetQty} sh (${formatPrice(plan.budgetInvest)}) → After-tax ${plan.budgetNetAfterTax != null && plan.budgetNetAfterTax >= 0 ? '+' : ''}${formatPrice(plan.budgetNetAfterTax)} (${plan.budgetNetAfterTaxPct?.toFixed(2)}%)`
+                                      : `Budget < 1 share (${formatPrice(s.buyAtPrice)})`}
+                                  </small>
+                                )}
+                              </>
+                            ) : plan?.unprofitable ? (
+                              <span className="down">Target below fees</span>
+                            ) : (
+                              <span className="down">Data unavailable</span>
+                            )}
+                          </td>
+                          <td>
+                            {s.stopLossPrice != null ? (
+                              <>
+                                <span className="down">{formatPrice(s.stopLossPrice)}</span>
+                                <small className="sub">
+                                  R:R{' '}
+                                  {s.riskRewardRatio != null ? (
+                                    <b className={s.riskRewardRatio >= 1.5 ? 'up' : 'amber'}>
+                                      1 : {s.riskRewardRatio.toFixed(2)}
+                                    </b>
+                                  ) : (
+                                    'Unavailable'
+                                  )}
+                                </small>
+                              </>
+                            ) : (
+                              <span className="down">Data unavailable</span>
+                            )}
+                          </td>
+                          <td>
+                            {s.analystTargetMean != null ? (
+                              <>
+                                <span>{formatPrice(s.analystTargetMean)}</span>
+                                <small className="sub">
+                                  Analyst Mean ({s.analystOpinions ?? '?'} est.)
+                                </small>
+                              </>
+                            ) : s.peFairValueTarget != null ? (
+                              <>
+                                <span>{formatPrice(s.peFairValueTarget)}</span>
+                                <small className="sub">CFA Sector P/E Fair Value</small>
+                              </>
+                            ) : (
+                              <span className="muted">Not published</span>
+                            )}
+                          </td>
+                          <td>
+                            {s.historyCandleCount != null && s.historyCandleCount > 0 ? (
+                              <>
+                                <div className="sym-row">
+                                  <small>
+                                    20D: {formatPrice(s.sma20)} · 50D: {formatPrice(s.sma50)}
+                                  </small>
+                                  {s.historyStale && <span className="stale-tag">STALE</span>}
+                                </div>
+                                <small className="meta-sub">
+                                  ATR(14): {formatPrice(s.atr14)}
+                                  {s.estTradingDaysToTarget != null ? ` (~${s.estTradingDaysToTarget}D swing dist.)` : ''} ·{' '}
+                                  {s.historyCandleCount}D ({formatMarketTime(s.historyLastCandleDate)})
+                                </small>
+                              </>
+                            ) : (
+                              <span className="down">Data unavailable</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </>
       )}
 
       {formOpen && (
@@ -1535,6 +2251,174 @@ export default function App() {
         </div>
       )}
 
+      {selectedSuggestion && (
+        <div className="modal-backdrop" onClick={() => setSelectedSuggestion(null)}>
+          <div className="modal modal-wide" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <div>
+                <div className="eyebrow">
+                  BUY / SELL SUGGESTION · {selectedSuggestion.sector ?? 'NSE EQUITY'}
+                  {selectedSuggestion.inHoldings ? ' · IN YOUR HOLDINGS' : ''}
+                </div>
+                <h3>
+                  {selectedSuggestion.symbol}{' '}
+                  <span className={suggestionStatusMeta(selectedSuggestion.actionStatus).cls}>
+                    {suggestionStatusMeta(selectedSuggestion.actionStatus).label}
+                  </span>
+                  {selectedSuggestion.priceStale && <span className="stale-tag">STALE PRICE</span>}
+                </h3>
+                <p>{selectedSuggestion.companyName ?? selectedSuggestion.symbol}</p>
+              </div>
+              <button type="button" className="close-btn" onClick={() => setSelectedSuggestion(null)}>×</button>
+            </div>
+
+            <div className="loading-note">{selectedSuggestion.actionSummary}</div>
+
+            {selectedSuggestion.unavailableReason && (
+              <div className="lookup-error">Data unavailable: {selectedSuggestion.unavailableReason}</div>
+            )}
+
+            <div className="detail-grid">
+              <div>
+                <label>Current Price ({selectedSuggestion.priceSource ?? 'Source unavailable'})</label>
+                <span>
+                  {selectedSuggestion.currentPrice != null ? formatPrice(selectedSuggestion.currentPrice) : 'Data unavailable'}
+                  <small className="sub">
+                    Market: {formatMarketTime(selectedSuggestion.priceMarketTime)} · Fetched:{' '}
+                    {formatMarketTime(selectedSuggestion.priceFetchedAt)}
+                    {selectedSuggestion.priceStale ? ' (STALE)' : ''}
+                  </small>
+                </span>
+              </div>
+              <div>
+                <label>Buy At Price (Entry Zone)</label>
+                <span className="up">
+                  {selectedSuggestion.buyAtPrice != null ? formatPrice(selectedSuggestion.buyAtPrice) : 'Data unavailable'}
+                  {selectedSuggestion.buyBasis && <small className="sub">{selectedSuggestion.buyBasis}</small>}
+                </span>
+              </div>
+              <div>
+                <label>Sell Target Price</label>
+                <span>
+                  {selectedSuggestion.sellAtPrice != null ? formatPrice(selectedSuggestion.sellAtPrice) : 'Data unavailable'}
+                  {selectedSuggestion.sellBasis && <small className="sub">{selectedSuggestion.sellBasis}</small>}
+                </span>
+              </div>
+              <div>
+                <label>Stop-Loss Price</label>
+                <span className="down">
+                  {selectedSuggestion.stopLossPrice != null ? formatPrice(selectedSuggestion.stopLossPrice) : 'Data unavailable'}
+                  {selectedSuggestion.stopLossBasis && <small className="sub">{selectedSuggestion.stopLossBasis}</small>}
+                </span>
+              </div>
+              <div>
+                <label>Risk / Reward Ratio</label>
+                <span>
+                  {selectedSuggestion.riskRewardRatio != null
+                    ? `1 : ${selectedSuggestion.riskRewardRatio.toFixed(2)}`
+                    : 'Data unavailable'}
+                </span>
+              </div>
+              <div>
+                <label>Min Investment (≥ 2% After Tax &amp; Fees)</label>
+                <span>
+                  {selectedSuggestion.meetsMin2PctAfterTax && selectedSuggestion.minInvestFor2PctAfterTax != null ? (
+                    <>
+                      {formatPrice(selectedSuggestion.minInvestFor2PctAfterTax)} ({selectedSuggestion.minQtyFor2PctAfterTax}{' '}
+                      {selectedSuggestion.minQtyFor2PctAfterTax === 1 ? 'share' : 'shares'})
+                      <small className="sub up">
+                        After-Tax Net +{formatPrice(selectedSuggestion.estNetProfitAfterTaxAt2PctQty)} (+
+                        {selectedSuggestion.estNetReturnAfterTaxPct?.toFixed(2)}%) · STCG Tax{' '}
+                        {formatPrice(selectedSuggestion.estStcgTaxAt2PctQty)}
+                      </small>
+                      {selectedSuggestion.maxAfterTaxReturnPct != null && (
+                        <small className="meta-sub">
+                          Max asymptotic after-tax upside: +{selectedSuggestion.maxAfterTaxReturnPct.toFixed(2)}%
+                        </small>
+                      )}
+                    </>
+                  ) : selectedSuggestion.minInvestmentAmount != null ? (
+                    <>
+                      <span className="amber">Below 2% after-tax target</span>
+                      <small className="sub">
+                        Max after-tax return: +{selectedSuggestion.maxAfterTaxReturnPct?.toFixed(2) ?? '0.00'}% · Break-even min{' '}
+                        {formatPrice(selectedSuggestion.minInvestmentAmount)} ({selectedSuggestion.minProfitableQty} sh)
+                      </small>
+                    </>
+                  ) : (
+                    'Data unavailable'
+                  )}
+                </span>
+              </div>
+              <div>
+                <label>Analyst Consensus Target</label>
+                <span>
+                  {selectedSuggestion.analystTargetMean != null
+                    ? `${formatPrice(selectedSuggestion.analystTargetMean)} (${formatPrice(selectedSuggestion.analystTargetLow)} – ${formatPrice(selectedSuggestion.analystTargetHigh)})`
+                    : 'Not published'}
+                  {selectedSuggestion.targetConsensusSource && (
+                    <small className="sub">
+                      {selectedSuggestion.targetConsensusSource} ·{' '}
+                      {formatMarketTime(selectedSuggestion.targetConsensusFetchedAt)}
+                    </small>
+                  )}
+                </span>
+              </div>
+              <div>
+                <label>CFA P/E Fair Value (EPS × Sector P/E)</label>
+                <span>
+                  {selectedSuggestion.peFairValueTarget != null
+                    ? formatPrice(selectedSuggestion.peFairValueTarget)
+                    : 'Data unavailable'}
+                  {selectedSuggestion.symbolPe != null && selectedSuggestion.sectorPe != null && (
+                    <small className="sub">
+                      Stock P/E {selectedSuggestion.symbolPe.toFixed(2)}x · Sector P/E{' '}
+                      {selectedSuggestion.sectorPe.toFixed(2)}x
+                    </small>
+                  )}
+                </span>
+              </div>
+              <div>
+                <label>Moving Averages (20 / 50 / 200 DMA)</label>
+                <span>
+                  {selectedSuggestion.sma20 != null
+                    ? `${formatPrice(selectedSuggestion.sma20)} / ${formatPrice(selectedSuggestion.sma50)} / ${formatPrice(selectedSuggestion.sma200)}`
+                    : 'Data unavailable'}
+                  {selectedSuggestion.historySource && (
+                    <small className="sub">
+                      {selectedSuggestion.historySource} · Last bar {formatMarketTime(selectedSuggestion.historyLastCandleDate)}
+                      {selectedSuggestion.historyStale ? ' (STALE)' : ''}
+                    </small>
+                  )}
+                </span>
+              </div>
+            </div>
+
+            {selectedSuggestion.officialReferences.length > 0 && (
+              <div className="checks-section">
+                <h4>Official Sources &amp; Methodology Citations</h4>
+                <div className="ref-box">
+                  {selectedSuggestion.officialReferences.map((ref) => (
+                    <div key={ref} className="ref-item">• {ref}</div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {selectedSuggestion.sourceFailures.length > 0 && (
+              <div className="checks-section">
+                <h4>Source Fallback / Diagnostic Log</h4>
+                <div className="ref-box warn-box">
+                  {selectedSuggestion.sourceFailures.map((err, idx) => (
+                    <div key={idx} className="ref-item">• {err}</div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {selectedSymbol && (
         <div className="modal-backdrop" onClick={() => setSelectedSymbol(null)}>
           <div className="modal modal-wide" onClick={(e) => e.stopPropagation()}>
@@ -1570,8 +2454,8 @@ export default function App() {
                       selectedQuote.changePercent > 0
                         ? 'up'
                         : selectedQuote.changePercent < 0
-                        ? 'down'
-                        : 'muted'
+                          ? 'down'
+                          : 'muted'
                     }
                   >
                     {selectedQuote.changePercent > 0 ? '+' : ''}
@@ -1669,8 +2553,8 @@ export default function App() {
                       {signalDetail.mode === 'FUNDAMENTAL'
                         ? 'Full Fundamental'
                         : signalDetail.mode === 'VALUATION_ONLY'
-                        ? 'Valuation Mode'
-                        : 'Insufficient Data'}
+                          ? 'Valuation Mode'
+                          : 'Insufficient Data'}
                       )
                     </h4>
                     <div className="checks-list">
